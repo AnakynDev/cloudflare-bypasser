@@ -11,7 +11,8 @@ def main() -> None:
     except CloudflareBypasserError as e:
         print(f"Failed to bypass Cloudflare: {e}")
     else:
-        print(f"cf_clearance: {clearance}")
+        print(f"cf_clearance: {clearance['cf_clearance']}")
+        print(f"user_agent: {clearance['user_agent']}")
 
 
 if __name__ == "__main__":

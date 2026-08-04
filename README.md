@@ -3,12 +3,21 @@
 A small Python library that opens a page behind Cloudflare's Turnstile
 challenge with [Camoufox](https://github.com/daijro/camoufox) and returns a
 valid `cf_clearance` cookie. If the challenge doesn't clear automatically, it
-simulates a human-like mouse move and click on the Turnstile checkbox.
+locates the Turnstile checkbox and clicks it directly.
+
+Cloudflare's widget isn't a simple thing to find: its iframe isn't reliably
+surfaced through Playwright's own frame tracking on Camoufox/Firefox, and its
+wrapper attaches a *closed* shadow root that hides it from a JS-side DOM walk
+too. This library resolves the iframe by walking the shadow DOM and loads a
+small bundled Firefox addon that forces every shadow root open before any
+page script runs, so the checkbox can actually be found and clicked. If the
+click still doesn't clear the challenge, it falls back to waiting for a
+human to solve it by hand in a visible (`headless=False`) browser window.
 
 ## Features
 
 - `get_clearance(url, timeout_ms, headless)` — one call, returns the
-  `cf_clearance` cookie value.
+  `cf_clearance` cookie and the user agent that solved it.
 - Detects whether the challenge already passed before attempting any click.
 - Typed exception hierarchy so callers can distinguish navigation, browser
   interaction, timeout, and missing-cookie failures.
@@ -66,17 +75,22 @@ try:
 except CloudflareBypasserError as e:
     print(f"Failed to bypass Cloudflare: {e}")
 else:
-    print(f"cf_clearance: {clearance}")
+    print(f"cf_clearance: {clearance['cf_clearance']}")
+    print(f"user_agent: {clearance['user_agent']}")
 ```
 
 See [`examples/basic_usage.py`](examples/basic_usage.py) for the full script.
 
 ## API
 
-### `get_clearance(url: str, timeout_ms: int, headless: bool) -> str`
+### `get_clearance(url: str, timeout_ms: int, headless: bool) -> dict`
 
-Navigates to `url` and returns its `cf_clearance` cookie once the Cloudflare
-Turnstile challenge is passed (automatically or via a simulated click).
+Navigates to `url` and returns a dict with the `cf_clearance` cookie and the
+`user_agent` that solved the challenge, once the Cloudflare Turnstile
+challenge is passed (automatically or via a click). Both values must be
+replayed together on every subsequent request — Cloudflare binds the
+clearance cookie to the client fingerprint (User-Agent included) that solved
+it, and a mismatched User-Agent gets the cookie rejected.
 
 ### Exceptions
 
