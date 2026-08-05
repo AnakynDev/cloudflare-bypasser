@@ -128,7 +128,7 @@ else:
 
 ## API
 
-### `get_clearance(url: str, timeout_ms: int, headless: bool) -> dict`
+### `get_clearance(url: str, timeout_ms: int, headless: bool, profile_dir: str | None = None) -> dict`
 
 Navigates to `url` and returns a dict with the `cf_clearance` cookie value,
 the full `cookies` jar for the site (name -> value), and the `user_agent`
@@ -139,6 +139,14 @@ client fingerprint (User-Agent included) that solved it, and a mismatched
 User-Agent gets the cookie rejected. Some sites also gate on their own
 session/CSRF cookies set alongside `cf_clearance`, which is why the full
 jar is returned instead of just that one cookie.
+
+`profile_dir` is optional and off by default. Pass a directory to reuse a
+persistent Firefox profile across calls instead of a fresh throwaway one
+every time — some fingerprint signals (WebGPU adapter, WebRTC's H.264 codec
+entry) only look genuine once a profile has had time to accumulate real
+state. See [`docs/browser-policies.md`](docs/browser-policies.md) for both
+cases this fixes, and why each also requires a one-time manual change to
+the installed browser bundle.
 
 ### Exceptions
 

@@ -3,6 +3,8 @@
 import time
 from pathlib import Path
 
+from camoufox.geolocation import get_geolocation
+from camoufox.ip import public_ip
 from camoufox.sync_api import Camoufox
 from playwright.sync_api import ElementHandle, Error, Frame, Page, TimeoutError
 
@@ -21,6 +23,38 @@ _CHECKBOX_CLICK_ATTEMPTS = 3
 _CHALLENGE_LOOP_ATTEMPTS = 4
 _CHALLENGE_LOOP_RECHECK_DELAY_S = 2
 _ADDON_PATH = str((Path(__file__).parent / "addon").resolve())
+
+# A browser queried immediately after launch reports several subsystems as
+# not-yet-initialized (negative Resource Timing values, WebRTC codec lists
+# missing H.264 pending the GMP/OpenH264 module) -- signals a real, long-lived
+# browser never shows. Settling on a blank page before the real navigation
+# lets those subsystems finish warming up first.
+_WARMUP_SETTLE_S = 2.5
+
+# Firefox loads its H.264 decoder (OpenH264) as a separate GMP plugin instead
+# of bundling it, so WebRTC's codec list omits H.264 until it's fetched and
+# registered -- these prefs make sure that happens.
+_FIREFOX_USER_PREFS = {
+    "media.gmp-gmpopenh264.enabled": True,
+    "media.gmp-manager.updateEnabled": True,
+}
+
+
+def _locale_with_english_fallback() -> list[str] | None:
+    """Real Firefox installs list an en-US/en fallback after the primary
+    locale (e.g. ``[pt-BR, pt, en-US, en]``); ``geoip=True`` alone only sets
+    the primary locale, leaving that fallback missing. Reuses Camoufox's own
+    IP-based locale detection (same result ``geoip=True`` would derive) so
+    the fallback list still adapts to wherever the process actually runs,
+    instead of hardcoding a region. Returns None if geoip lookup fails for
+    any reason (offline, IP API down, geoip extra not installed) -- callers
+    fall back to plain geoip=True with no fallback list in that case.
+    """
+    try:
+        primary = get_geolocation(public_ip()).locale
+    except Exception:
+        return None
+    return [primary.as_string, primary.language, "en-US", "en"]
 
 _SHADOW_ROOTS_JS = """
 () => {
@@ -229,7 +263,7 @@ def _click_checkbox(checkbox: ElementHandle) -> bool:
             continue
     return False
 
-def get_clearance(url: str, timeout_ms: int, headless: bool) -> dict:
+def get_clearance(url: str, timeout_ms: int, headless: bool, profile_dir: str | None = None) -> dict:
     """Navigate to ``url`` and return its Cloudflare ``cf_clearance`` cookie.
 
     If the Cloudflare Turnstile challenge isn't passed automatically, this
@@ -256,12 +290,50 @@ def get_clearance(url: str, timeout_ms: int, headless: bool) -> dict:
     ``_CHALLENGE_LOOP_ATTEMPTS`` times, and raises ``ChallengeLoopError``
     if the checkbox keeps coming back instead of actually clearing.
 
+    Beyond the widget itself, a handful of fingerprint signals only look
+    right once the browser has done a real navigation: on a cold process,
+    Resource Timing reports impossible negative values (e.g. ``fetchStart``
+    below zero) and WebRTC's codec list is missing H.264 until the GMP
+    plugin loads. Waiting longer on a blank page doesn't help — only an
+    actual HTTP navigation settles those subsystems — so this hits ``url``
+    once as a throwaway warm-up, waits, then reloads before searching for
+    the checkbox; the reload is what the challenge (and anything else
+    inspecting the page) actually sees. ``geoip=True`` also derives
+    locale/timezone from the real egress IP instead of leaving Camoufox to
+    pick a random one, so they don't disagree with where the request is
+    actually coming from. That alone only sets the primary locale though —
+    a real Firefox install's ``navigator.languages`` also lists an en-US/en
+    fallback after it, so the same IP lookup is reused to build that full
+    list (see ``_locale_with_english_fallback``) rather than leaving it
+    short.
+
     Args:
         url: The page to open, expected to be protected by Cloudflare.
         timeout_ms: How long to wait, in milliseconds, at each step that
             depends on Cloudflare/the browser (challenge detection, widget
             attachment, manual-solve wait).
         headless: Whether to run the browser headless.
+        profile_dir: Optional path to a persistent Firefox profile directory,
+            reused across calls instead of a fresh throwaway profile every
+            time. Off by default (``None``) — matches prior behavior exactly.
+            Two fingerprint signals only look real with this set, and both
+            also require a one-time manual change to the installed browser
+            bundle's locked policies (see ``docs/browser-policies.md``):
+            a fresh profile always reports a WebGPU adapter of ``null``
+            (needs ``HardwareAcceleration`` unlocked), and WebRTC's codec
+            list always omits H.264 (needs ``DisableSystemAddonUpdate``
+            unlocked, so the GMP OpenH264 plugin can actually download —
+            it's fetched once and reused, not re-downloaded per launch).
+            Passing a directory here also turns on ``dom.webgpu.enabled``
+            and resets the GMP manager's last-check timestamps to force an
+            immediate download attempt instead of waiting on Firefox's own
+            schedule — neither has any effect without both a persistent
+            profile and the matching policy unlocked. Also deletes any
+            existing ``xulstore.json`` in this directory before launch:
+            Firefox otherwise restores the exact chrome window size/position
+            from the profile's last session, which would make every call
+            using this profile report identical window geometry — a stable
+            cross-session correlator.
 
     Returns:
         A dict with the ``cf_clearance`` cookie value, the full ``cookies``
@@ -283,19 +355,69 @@ def get_clearance(url: str, timeout_ms: int, headless: bool) -> dict:
             clearing.
         CloudflareBypasserError: For any other unexpected failure.
     """
+    firefox_user_prefs = dict(_FIREFOX_USER_PREFS)
+    launch_kwargs = dict(
+        headless=headless,
+        i_know_what_im_doing=True,
+        config={"forceScopeAccess": True},
+        disable_coop=True,
+        main_world_eval=True,
+        addons=[_ADDON_PATH],
+        geoip=True,
+    )
+    # geoip=True alone only sets the primary locale, missing the en-US/en
+    # fallback real installs have. Only matters with locale_list resolved.
+    locale_list = _locale_with_english_fallback()
+    if locale_list:
+        launch_kwargs["locale"] = locale_list
+
+    if profile_dir:
+        firefox_user_prefs["dom.webgpu.enabled"] = True
+        # Firefox only checks for GMP plugin updates (OpenH264, Widevine) on
+        # its own schedule; resetting these to 0 makes it think it has never
+        # checked, so the download starts on this launch instead of waiting.
+        # Only worth doing with a persistent profile -- otherwise the plugin
+        # has nowhere to survive to and every launch pays the download again.
+        firefox_user_prefs["media.gmp-manager.lastCheck"] = 0
+        firefox_user_prefs["media.gmp-manager.lastEmptyCheck"] = 0
+        launch_kwargs["persistent_context"] = True
+        launch_kwargs["user_data_dir"] = profile_dir
+
+        # Firefox persists the chrome window's last size/position for this
+        # profile in xulstore.json and restores it on every future launch,
+        # overriding Camoufox's per-launch randomized window fingerprint --
+        # every session of this profile would otherwise report the exact
+        # same geometry, a stable cross-session correlator. Deleting it
+        # forces a fresh (still profile-persistent otherwise) random size
+        # each call; harmless if it doesn't exist yet (first launch).
+        try:
+            (Path(profile_dir) / "xulstore.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+    launch_kwargs["firefox_user_prefs"] = firefox_user_prefs
+
     try:
-        with Camoufox(
-            headless=headless,
-            i_know_what_im_doing=True,
-            config={"forceScopeAccess": True},
-            disable_coop=True,
-            main_world_eval=True,
-            addons=[_ADDON_PATH],
-        ) as browser:
-            page = browser.new_page(viewport={"width": 1280, "height": 720})
+        with Camoufox(**launch_kwargs) as browser:
+            # No explicit viewport: Camoufox defaults new_page() to no_viewport=True
+            # so the window's reported inner/outer dimensions stay internally
+            # consistent with the generated fingerprint. Passing viewport= here
+            # overrides that and produces an impossible inner/outer gap.
+            #
+            # With profile_dir set, Camoufox() returns a persistent BrowserContext
+            # instead of a Browser -- it may already own a page (the profile's
+            # last session), so reuse that instead of always opening a new one.
+            page = browser.pages[0] if profile_dir and browser.pages else browser.new_page()
 
             try:
+                # A real HTTP navigation, not just elapsed time, is what
+                # settles the network/GMP/timing subsystems -- about:blank
+                # doesn't touch them. So the first hit to url is throwaway
+                # warm-up; the reload is the one Cloudflare actually sees,
+                # by which point those subsystems report real values instead
+                # of cold-start placeholders (e.g. a negative fetchStart).
                 page.goto(url)
+                time.sleep(_WARMUP_SETTLE_S)
+                page.reload()
             except Error as e:
                 raise NavigationError(e) from e
 
