@@ -11,6 +11,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from cloudflare_bypasser import main as main_module
 from cloudflare_bypasser.exceptions import (
     BrowserTimeoutError,
+    ChallengeLoopError,
     ClearanceNotFoundError,
     CloudflareBypasserError,
     NavigationError,
@@ -29,6 +30,7 @@ def test_get_cookie_returns_clearance_value(mock_page: MagicMock) -> None:
 
     assert main_module._get_cookie(mock_page) == {
         "cf_clearance": "token-123",
+        "cookies": {"other": "irrelevant", "cf_clearance": "token-123"},
         "user_agent": "ua-string",
     }
 
@@ -43,31 +45,29 @@ def test_get_cookie_raises_when_missing(mock_page: MagicMock) -> None:
 # --- _successful_challenge ----------------------------------------------
 
 
-def test_successful_challenge_true_when_link_hides(mock_page: MagicMock) -> None:
-    mock_page.locator.return_value.wait_for.return_value = None
+def test_successful_challenge_true_when_cookie_appears(mock_page: MagicMock) -> None:
+    mock_page.context.cookies.return_value = [OTHER_COOKIE, CF_CLEARANCE_COOKIE]
 
     assert main_module._successful_challenge(mock_page, 1000) is True
 
 
 def test_successful_challenge_false_on_timeout(mock_page: MagicMock) -> None:
-    mock_page.locator.return_value.wait_for.side_effect = PlaywrightTimeoutError(
-        "timed out"
-    )
+    mock_page.context.cookies.return_value = [OTHER_COOKIE]
 
-    assert main_module._successful_challenge(mock_page, 1000) is False
+    assert main_module._successful_challenge(mock_page, 1) is False
 
 
 # --- _challenge_passed ----------------------------------------------------
 
 
-def test_challenge_passed_true_when_link_absent(mock_page: MagicMock) -> None:
-    mock_page.locator.return_value.count.return_value = 0
+def test_challenge_passed_true_when_cookie_present(mock_page: MagicMock) -> None:
+    mock_page.context.cookies.return_value = [CF_CLEARANCE_COOKIE]
 
     assert main_module._challenge_passed(mock_page) is True
 
 
-def test_challenge_passed_false_when_link_present(mock_page: MagicMock) -> None:
-    mock_page.locator.return_value.count.return_value = 1
+def test_challenge_passed_false_when_cookie_absent(mock_page: MagicMock) -> None:
+    mock_page.context.cookies.return_value = [OTHER_COOKIE]
 
     assert main_module._challenge_passed(mock_page) is False
 
@@ -315,7 +315,11 @@ def test_get_clearance_returns_cookie_on_autopass(
 
     result = main_module.get_clearance("https://example.com", 1000, True)
 
-    assert result == {"cf_clearance": "token-123", "user_agent": "ua-string"}
+    assert result == {
+        "cf_clearance": "token-123",
+        "cookies": {"cf_clearance": "token-123"},
+        "user_agent": "ua-string",
+    }
     mock_page.goto.assert_called_once_with("https://example.com")
 
 
@@ -337,7 +341,11 @@ def test_get_clearance_clicks_checkbox_and_returns_cookie_on_success(
 
     result = main_module.get_clearance("https://example.com", 1000, True)
 
-    assert result == {"cf_clearance": "token-123", "user_agent": "ua-string"}
+    assert result == {
+        "cf_clearance": "token-123",
+        "cookies": {"cf_clearance": "token-123"},
+        "user_agent": "ua-string",
+    }
     click_mock.assert_called_once_with(checkbox)
 
 
@@ -361,7 +369,74 @@ def test_get_clearance_falls_back_to_manual_wait_when_click_fails(
 
     result = main_module.get_clearance("https://example.com", 1000, True)
 
-    assert result == {"cf_clearance": "token-123", "user_agent": "ua-string"}
+    assert result == {
+        "cf_clearance": "token-123",
+        "cookies": {"cf_clearance": "token-123"},
+        "user_agent": "ua-string",
+    }
+
+
+def test_get_clearance_retries_after_checkbox_reappears_then_succeeds(
+    mock_page: MagicMock,
+    patch_camoufox: Callable[[ModuleType], MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cf_clearance cookie can appear and still not mean the challenge
+    cleared -- if the checkbox comes back, this must click again rather than
+    trusting the first cookie."""
+    patch_camoufox(main_module)
+    first_checkbox = MagicMock()
+    reappeared_checkbox = MagicMock()
+    click_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(
+        main_module, "_wait_for_challenge_or_checkbox", lambda page, timeout_ms: first_checkbox
+    )
+    monkeypatch.setattr(main_module, "_click_checkbox", click_mock)
+    monkeypatch.setattr(main_module, "_successful_challenge", lambda page, timeout_ms: True)
+    monkeypatch.setattr(main_module, "_find_cf_iframes", lambda page: [])
+    monkeypatch.setattr(
+        main_module, "_find_ready_checkbox", MagicMock(side_effect=[reappeared_checkbox, None])
+    )
+    monkeypatch.setattr(main_module.time, "sleep", lambda seconds: None)
+    mock_page.context.cookies.return_value = [CF_CLEARANCE_COOKIE]
+    mock_page.evaluate.return_value = "ua-string"
+
+    result = main_module.get_clearance("https://example.com", 1000, True)
+
+    assert result == {
+        "cf_clearance": "token-123",
+        "cookies": {"cf_clearance": "token-123"},
+        "user_agent": "ua-string",
+    }
+    assert click_mock.call_args_list == [
+        ((first_checkbox,),),
+        ((reappeared_checkbox,),),
+    ]
+
+
+def test_get_clearance_raises_challenge_loop_error_when_checkbox_keeps_reappearing(
+    mock_page: MagicMock,
+    patch_camoufox: Callable[[ModuleType], MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_camoufox(main_module)
+    checkbox = MagicMock()
+    click_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(
+        main_module, "_wait_for_challenge_or_checkbox", lambda page, timeout_ms: checkbox
+    )
+    monkeypatch.setattr(main_module, "_click_checkbox", click_mock)
+    monkeypatch.setattr(main_module, "_successful_challenge", lambda page, timeout_ms: True)
+    monkeypatch.setattr(main_module, "_find_cf_iframes", lambda page: [])
+    monkeypatch.setattr(main_module, "_find_ready_checkbox", lambda iframes: checkbox)
+    monkeypatch.setattr(main_module.time, "sleep", lambda seconds: None)
+    mock_page.context.cookies.return_value = [CF_CLEARANCE_COOKIE]
+    mock_page.evaluate.return_value = "ua-string"
+
+    with pytest.raises(ChallengeLoopError):
+        main_module.get_clearance("https://example.com", 1000, True)
+
+    assert click_mock.call_count == main_module._CHALLENGE_LOOP_ATTEMPTS
 
 
 def test_get_clearance_wraps_navigation_failure(

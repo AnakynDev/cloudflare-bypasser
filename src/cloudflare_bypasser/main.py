@@ -8,6 +8,7 @@ from playwright.sync_api import ElementHandle, Error, Frame, Page, TimeoutError
 
 from .exceptions import (
     BrowserTimeoutError,
+    ChallengeLoopError,
     ClearanceNotFoundError,
     CloudflareBypasserError,
     NavigationError,
@@ -17,6 +18,8 @@ _VERIFY_INPUT_SELECTOR = 'input[type="checkbox"]'
 _CF_IFRAME_SRC_FILTER = "challenges.cloudflare.com/cdn-cgi/challenge-platform/"
 _POLL_INTERVAL_S = 0.25
 _CHECKBOX_CLICK_ATTEMPTS = 3
+_CHALLENGE_LOOP_ATTEMPTS = 4
+_CHALLENGE_LOOP_RECHECK_DELAY_S = 2
 _ADDON_PATH = str((Path(__file__).parent / "addon").resolve())
 
 _SHADOW_ROOTS_JS = """
@@ -42,62 +45,82 @@ _SHADOW_ROOTS_JS = """
 
 
 def _get_cookie(page: Page) -> dict:
-    """Read the ``cf_clearance`` cookie and matching user agent from the page.
+    """Read every cookie for the target site plus the matching user agent.
 
-    The ``cf_clearance`` cookie is bound by Cloudflare to the client
-    fingerprint (User-Agent included) that solved the challenge, so callers
-    must replay both together or the cookie will be rejected.
+    ``cf_clearance`` alone proves the Turnstile challenge passed, but many
+    sites also gate on their own application-level cookies (session,
+    CSRF/XSRF tokens, custom anti-bot signals) set alongside it -- callers
+    that replay only ``cf_clearance`` can still get rejected by the origin
+    even though Cloudflare itself would let them through. Returning the full
+    cookie jar for the page's URL is the only way to hand callers everything
+    they might need, without hard-coding assumptions about any one site.
+
+    Cookies are scoped to ``page.url`` (not the whole browser context):
+    the Turnstile widget's cross-origin iframe sets its own ``cf_clearance``
+    for its own domain, which is a different, unrelated cookie from the one
+    the target site itself needs -- reading the whole context risks
+    returning that one instead.
 
     Args:
         page: The Playwright page to read cookies/user agent from.
 
     Returns:
-        A dict with the ``cf_clearance`` cookie value and the ``user_agent``
+        A dict with the ``cf_clearance`` cookie value, the full ``cookies``
+        jar (name -> value, scoped to the target URL) and the ``user_agent``
         that solved the challenge.
 
     Raises:
         ClearanceNotFoundError: If no ``cf_clearance`` cookie is present.
     """
-    clearance = next(
-        (c["value"] for c in page.context.cookies()
-        if c["name"] == "cf_clearance"), None
-    )
+    cookies = {c["name"]: c["value"] for c in page.context.cookies(page.url)}
 
-    if not clearance:
+    if "cf_clearance" not in cookies:
         raise ClearanceNotFoundError("cf_clearance cookie not found.")
 
     user_agent = page.evaluate("() => navigator.userAgent")
 
-    return {"cf_clearance": clearance, "user_agent": user_agent}
+    return {
+        "cf_clearance": cookies["cf_clearance"],
+        "cookies": cookies,
+        "user_agent": user_agent,
+    }
+
+def _has_clearance_cookie(page: Page) -> bool:
+    """Check for the cf_clearance cookie -- the actual proof the challenge passed.
+
+    Some sites keep the Cloudflare attribution widget/link on the page even
+    after clearance is granted, so that link's presence/absence is not a
+    reliable pass/fail signal on its own. The cookie is the one thing every
+    caller of this library actually needs, so it is also the ground truth
+    for whether the challenge passed. Scoped to ``page.url`` -- see
+    ``_get_cookie`` for why the whole context isn't used.
+    """
+    return any(c["name"] == "cf_clearance" for c in page.context.cookies(page.url))
 
 def _successful_challenge(page: Page, timeout_ms: int) -> bool:
-    """Check whether the Cloudflare challenge has already been passed.
+    """Poll for the cf_clearance cookie to appear after a checkbox click.
 
     Args:
         page: The Playwright page currently displaying (or having passed)
             the challenge.
-        timeout_ms: How long to wait, in milliseconds, for the Cloudflare
-            attribution link to disappear.
+        timeout_ms: How long to wait, in milliseconds, for the cookie to
+            appear.
 
     Returns:
-        ``True`` if the challenge attribution link disappeared within
-        ``timeout_ms`` (challenge passed), ``False`` if it timed out.
+        ``True`` if the cookie appeared within ``timeout_ms``, ``False`` if
+        it timed out.
     """
-    cloudflare_link = page.locator(
-        'a[href*="cloudflare.com?utm_source=challenge"]'
-    )
-    try:
-        cloudflare_link.wait_for(state="hidden", timeout=timeout_ms)
-        return True
-    except TimeoutError:
-        return False
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        if _has_clearance_cookie(page):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_POLL_INTERVAL_S)
 
 def _challenge_passed(page: Page) -> bool:
     """One-shot, non-blocking check of whether the challenge already passed."""
-    cloudflare_link = page.locator(
-        'a[href*="cloudflare.com?utm_source=challenge"]'
-    )
-    return cloudflare_link.count() == 0
+    return _has_clearance_cookie(page)
 
 def _get_shadow_roots(queryable: Page | Frame | ElementHandle) -> list[ElementHandle]:
     """Collect every shadow root reachable from ``queryable``, recursively.
@@ -227,7 +250,11 @@ def get_clearance(url: str, timeout_ms: int, headless: bool) -> dict:
     checkbox can't be found/clicked at all), this falls back to waiting for
     a human to solve it by hand in the visible browser window, so
     ``headless=False`` remains the reliable mode for a challenge that
-    doesn't auto-pass.
+    doesn't auto-pass. A cf_clearance cookie appearing is itself not
+    conclusive: some sites re-issue the checkbox shortly after, silently
+    invalidating that cookie. This retries the click up to
+    ``_CHALLENGE_LOOP_ATTEMPTS`` times, and raises ``ChallengeLoopError``
+    if the checkbox keeps coming back instead of actually clearing.
 
     Args:
         url: The page to open, expected to be protected by Cloudflare.
@@ -237,9 +264,13 @@ def get_clearance(url: str, timeout_ms: int, headless: bool) -> dict:
         headless: Whether to run the browser headless.
 
     Returns:
-        A dict with the ``cf_clearance`` cookie value and the ``user_agent``
-        that solved the challenge — both must be replayed together, since
-        Cloudflare binds the cookie to that user agent.
+        A dict with the ``cf_clearance`` cookie value, the full ``cookies``
+        jar for the target site, and the ``user_agent`` that solved the
+        challenge. Replay ``cookies`` and ``user_agent`` together on every
+        subsequent request: Cloudflare binds ``cf_clearance`` to that user
+        agent, and some sites also gate on their own session/CSRF cookies
+        set alongside it -- ``cf_clearance`` on its own is not always
+        enough.
 
     Raises:
         NavigationError: If navigating to ``url`` fails.
@@ -247,6 +278,9 @@ def get_clearance(url: str, timeout_ms: int, headless: bool) -> dict:
             checkbox widget ever appears.
         ClearanceNotFoundError: If the challenge still hasn't passed after
             the manual-solve wait, or if ``cf_clearance`` is missing.
+        ChallengeLoopError: If the checkbox keeps reappearing after
+            ``_CHALLENGE_LOOP_ATTEMPTS`` clicks instead of actually
+            clearing.
         CloudflareBypasserError: For any other unexpected failure.
     """
     try:
@@ -276,15 +310,29 @@ def get_clearance(url: str, timeout_ms: int, headless: bool) -> dict:
                     "appeared within the timeout."
                 )
 
-            # Attempt the automated click regardless of outcome, then fall
-            # through to the same wait used for a human click — a failed or
-            # rejected click just means the timeout window is spent waiting
-            # for manual intervention instead of an instant pass.
-            _click_checkbox(checkbox)
+            for _ in range(_CHALLENGE_LOOP_ATTEMPTS):
+                # Attempt the automated click regardless of outcome, then
+                # fall through to the same wait used for a human click — a
+                # failed or rejected click just means the timeout window is
+                # spent waiting for manual intervention instead of an
+                # instant pass.
+                _click_checkbox(checkbox)
 
-            if _successful_challenge(page, timeout_ms):
-                return _get_cookie(page)
-            raise ClearanceNotFoundError()
+                if not _successful_challenge(page, timeout_ms):
+                    raise ClearanceNotFoundError()
+
+                # A cf_clearance cookie appearing doesn't always mean the
+                # challenge actually cleared -- some sites re-issue the
+                # widget shortly after, invalidating that cookie. Give it a
+                # moment, then check whether the checkbox is back.
+                time.sleep(_CHALLENGE_LOOP_RECHECK_DELAY_S)
+                checkbox = _find_ready_checkbox(_find_cf_iframes(page))
+                if checkbox is None:
+                    return _get_cookie(page)
+
+            raise ChallengeLoopError(
+                f"Checkbox kept reappearing after {_CHALLENGE_LOOP_ATTEMPTS} clicks."
+            )
 
     except CloudflareBypasserError:
         raise
@@ -292,5 +340,5 @@ def get_clearance(url: str, timeout_ms: int, headless: bool) -> dict:
         raise CloudflareBypasserError(e) from e
 
 if __name__ == "__main__":
-    token = get_clearance("https://2captcha.com/demo/cloudflare-turnstile-challenge", 10000, False)
+    token = get_clearance("https://allcarmanuals.com/makesmodels.html", 10000, False)
     print(token)

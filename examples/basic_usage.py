@@ -12,6 +12,7 @@ def main() -> None:
         print(f"Failed to bypass Cloudflare: {e}")
     else:
         print(f"cf_clearance: {clearance['cf_clearance']}")
+        print(f"cookies: {clearance['cookies']}")
         print(f"user_agent: {clearance['user_agent']}")
 
 

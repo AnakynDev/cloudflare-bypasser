@@ -13,14 +13,21 @@ small bundled Firefox addon that forces every shadow root open before any
 page script runs, so the checkbox can actually be found and clicked. If the
 click still doesn't clear the challenge, it falls back to waiting for a
 human to solve it by hand in a visible (`headless=False`) browser window.
+A cf_clearance cookie appearing is also not treated as final proof by
+itself — some sites re-issue the checkbox shortly after, so this retries the
+click a few times and raises a dedicated error if it keeps coming back
+instead of actually clearing.
 
 ## Features
 
-- `get_clearance(url, timeout_ms, headless)` — one call, returns the
-  `cf_clearance` cookie and the user agent that solved it.
+- `get_clearance(url, timeout_ms, headless)` — one call, returns the full
+  cookie jar for the site (`cf_clearance` plus any session/CSRF cookies the
+  site itself set alongside it) and the user agent that solved it.
 - Detects whether the challenge already passed before attempting any click.
+- Retries the click and raises a dedicated error if the checkbox keeps
+  reappearing instead of the challenge actually clearing.
 - Typed exception hierarchy so callers can distinguish navigation, browser
-  interaction, timeout, and missing-cookie failures.
+  interaction, timeout, challenge-loop, and missing-cookie failures.
 - Fully type-hinted (ships a `py.typed` marker).
 
 ## Requirements
@@ -65,6 +72,11 @@ python -m camoufox fetch
 
 ## Usage
 
+### Basic
+
+Catch `CloudflareBypasserError`, the common base class, when you don't need
+to distinguish why the bypass failed:
+
 ```python
 from cloudflare_bypasser import CloudflareBypasserError, get_clearance
 
@@ -76,21 +88,57 @@ except CloudflareBypasserError as e:
     print(f"Failed to bypass Cloudflare: {e}")
 else:
     print(f"cf_clearance: {clearance['cf_clearance']}")
+    print(f"cookies: {clearance['cookies']}")
     print(f"user_agent: {clearance['user_agent']}")
 ```
 
 See [`examples/basic_usage.py`](examples/basic_usage.py) for the full script.
 
+### Handling specific failures
+
+Catch individual exceptions when the caller should react differently
+depending on where the bypass failed (see [Exceptions](#exceptions) below):
+
+```python
+from cloudflare_bypasser import (
+    BrowserTimeoutError,
+    ChallengeLoopError,
+    ClearanceNotFoundError,
+    NavigationError,
+    get_clearance,
+)
+
+URL = "https://example.com"
+
+try:
+    clearance = get_clearance(URL, timeout_ms=15000, headless=False)
+except NavigationError as e:
+    print(f"Could not reach {URL}: {e}")
+except BrowserTimeoutError as e:
+    print(f"Challenge widget never appeared: {e}")
+except ChallengeLoopError as e:
+    print(f"Checkbox kept reappearing instead of clearing: {e}")
+except ClearanceNotFoundError as e:
+    print(f"Challenge did not resolve into a clearance cookie: {e}")
+else:
+    print(f"cf_clearance: {clearance['cf_clearance']}")
+    print(f"cookies: {clearance['cookies']}")
+    print(f"user_agent: {clearance['user_agent']}")
+```
+
 ## API
 
 ### `get_clearance(url: str, timeout_ms: int, headless: bool) -> dict`
 
-Navigates to `url` and returns a dict with the `cf_clearance` cookie and the
-`user_agent` that solved the challenge, once the Cloudflare Turnstile
-challenge is passed (automatically or via a click). Both values must be
-replayed together on every subsequent request — Cloudflare binds the
-clearance cookie to the client fingerprint (User-Agent included) that solved
-it, and a mismatched User-Agent gets the cookie rejected.
+Navigates to `url` and returns a dict with the `cf_clearance` cookie value,
+the full `cookies` jar for the site (name -> value), and the `user_agent`
+that solved the challenge, once the Cloudflare Turnstile challenge is passed
+(automatically or via a click). Replay `cookies` and `user_agent` together
+on every subsequent request — Cloudflare binds the clearance cookie to the
+client fingerprint (User-Agent included) that solved it, and a mismatched
+User-Agent gets the cookie rejected. Some sites also gate on their own
+session/CSRF cookies set alongside `cf_clearance`, which is why the full
+jar is returned instead of just that one cookie.
 
 ### Exceptions
 
@@ -101,9 +149,10 @@ All exceptions live in `cloudflare_bypasser` and derive from
 CloudflareBypasserError
 ├── BrowserError
 │   ├── NavigationError            # navigating to the URL failed
-│   └── BrowserInteractionError     # mouse/locator interaction failed
-├── BrowserTimeoutError             # the Turnstile widget never attached
-└── ClearanceNotFoundError          # cf_clearance cookie was never set
+│   └── BrowserInteractionError    # mouse/locator interaction failed
+├── BrowserTimeoutError            # the Turnstile widget never attached
+├── ClearanceNotFoundError         # cf_clearance cookie was never set
+└── ChallengeLoopError             # checkbox kept reappearing instead of clearing
 ```
 
 Catch `CloudflareBypasserError` for a catch-all, or a specific subclass to
